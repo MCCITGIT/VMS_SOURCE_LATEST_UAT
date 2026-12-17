@@ -6,6 +6,13 @@ Imports System.Globalization
 ' Author: MUKESH BHAGAT  Created: 10-12-2026
 ' One Pando indent can be linked to several depots. Used by the vendor (UNIT login, own indents only) and by HO
 ' (HO-MARKETING / SYSADMIN, any vendor). Create Despatch Challan then offers the indent to each linked depot.
+' Modified-by MUKESH BHAGAT 16-12-2026: "Times allowed" - how many times the indent can be used for one depot.
+' Modified-by MUKESH BHAGAT 17-12-2026: shows indents disabled by the 24-hour scheduler; they can no longer be changed here.
+' Modified-by MUKESH BHAGAT 17-12-2026: HO has no role for now, so the vendor can change any number and remove any unused link, whoever added it.
+' Modified-by MUKESH BHAGAT 17-12-2026: the indent list loads 20 rows at a time (lazy loading, Load more / scroll) instead of page numbers.
+' Modified-by MUKESH BHAGAT 17-12-2026: the list has an Active / Not active column; an indent that is used or not active shows View instead of the link icon.
+' Modified-by MUKESH BHAGAT 17-12-2026: list columns renamed Linked Depot (the Pando depot) and Additional Depot, each with its Times allowed.
+' Modified-by MUKESH BHAGAT 17-12-2026: once a challan was made with an indent, its depots and Times allowed are read-only.
 Partial Class IndentDepotLinking
     Inherits System.Web.UI.Page
     Dim userInfo As VMSUserEntity = New VMSUserEntity()
@@ -119,7 +126,7 @@ Partial Class IndentDepotLinking
     Protected Sub ddlUnit_SelectedIndexChanged(ByVal sender As Object, ByVal e As EventArgs)
         Try
             ClosePanel()
-            gvIndent.PageIndex = 0
+            ShownRows = PageStep
             BindIndents()
             BindList()
         Catch ex As Exception
@@ -133,6 +140,82 @@ Partial Class IndentDepotLinking
         Return Nothing
     End Function
 
+    ''' <summary>Disabled indents of the vendor on screen, by indent id.</summary>
+    Private disabledRows As New Dictionary(Of String, DataRow)(StringComparer.OrdinalIgnoreCase)
+
+    Private Sub ReadDisabled(ByVal unit As String)
+        disabledRows.Clear()
+        Dim ds As DataSet = New IndentDepotLinkClass().GetDisabled(unit)
+        If Not HasRows(ds) Then Exit Sub
+        For Each dr As DataRow In ds.Tables(0).Rows
+            disabledRows(Convert.ToString(dr("indent_id"))) = dr
+        Next
+    End Sub
+
+    ''' <summary>True while a challan that counts uses the indent on screen: nothing can be changed.</summary>
+    Private frozen As Boolean
+
+    ''' <summary>Active = can still be linked and used; Not active = switched off by the 24-hour rule.</summary>
+    Protected Function StatusPill(ByVal indentId As Object) As String
+        If IsDisabled(indentId) Then Return "<span class=""idl-pill is-used"" title=""Switched off 24 hours after the first challan"">Not active</span>"
+        Return "<span class=""idl-pill is-open"">Active</span>"
+    End Function
+
+    ''' <summary>True when nothing can be changed any more: a challan was made with the indent, or it is not active. The list then shows View instead of the link icon.</summary>
+    Protected Function IsClosed(ByVal indentId As Object, ByVal usedBy As Object) As Boolean
+        Return IsDisabled(indentId) OrElse (Not IsDBNull(usedBy) AndAlso Convert.ToString(usedBy).Trim() <> "")
+    End Function
+
+    ''' <summary>Times allowed per indent and depot of the vendor ("indent|depot" -> number); no entry means 1.</summary>
+    Private limitRows As New Dictionary(Of String, Integer)(StringComparer.OrdinalIgnoreCase)
+
+    Private Sub ReadLimits(ByVal unit As String)
+        limitRows.Clear()
+        Dim ds As DataSet = New IndentDepotLinkClass().GetLimits(unit)
+        If Not HasRows(ds) Then Exit Sub
+        For Each dr As DataRow In ds.Tables(0).Rows
+            limitRows(Convert.ToString(dr("indent_id")) & "|" & Convert.ToString(dr("depot_code")).Trim()) = Convert.ToInt32(dr("max_use"))
+        Next
+    End Sub
+
+    Private Function TimesText(ByVal indentId As String, ByVal depotCode As String) As String
+        Dim n As Integer
+        If Not limitRows.TryGetValue(indentId & "|" & depotCode.Trim(), n) Then n = 1   ' no row = 1 (TryGetValue sets 0 when nothing is found)
+        Return "<span class=""idl-sub"">Times allowed: " & n.ToString(CultureInfo.InvariantCulture) & "</span>"
+    End Function
+
+    Protected Function PandoText(ByVal indentId As Object, ByVal shipTo As Object, ByVal shipToName As Object) As String
+        Return HttpUtility.HtmlEncode(Convert.ToString(shipToName)) & TimesText(Convert.ToString(indentId), Convert.ToString(shipTo))
+    End Function
+
+    ''' <summary>linked_depots is "code - name, code - name"; each depot goes on its own line with its Times allowed.</summary>
+    Protected Function AdditionalText(ByVal indentId As Object, ByVal linked As Object) As String
+        If IsDBNull(linked) OrElse Convert.ToString(linked).Trim() = "" Then Return ""
+        Dim sb As New System.Text.StringBuilder()
+        For Each part As String In Convert.ToString(linked).Split(New String() {", "}, StringSplitOptions.RemoveEmptyEntries)
+            Dim code As String = part.Split(New String() {" - "}, StringSplitOptions.None)(0).Trim()
+            sb.Append("<div>").Append(HttpUtility.HtmlEncode(part)).Append(TimesText(Convert.ToString(indentId), code)).Append("</div>")
+        Next
+        Return sb.ToString()
+    End Function
+
+    Protected Function IsDisabled(ByVal indentId As Object) As Boolean
+        Return disabledRows.ContainsKey(Convert.ToString(indentId))
+    End Function
+
+    Private Const PageStep As Integer = 20
+
+    ''' <summary>How many rows of the list are shown now; grows by PageStep each time the user scrolls to the end.</summary>
+    Private Property ShownRows As Integer
+        Get
+            Dim v As Object = ViewState("shown")
+            Return If(v Is Nothing, PageStep, Convert.ToInt32(v))
+        End Get
+        Set(ByVal value As Integer)
+            ViewState("shown") = value
+        End Set
+    End Property
+
     Private Sub BindList()
         If UnitCode = "" Then
             pnlList.Visible = False
@@ -143,9 +226,26 @@ Partial Class IndentDepotLinking
         Dim ds As DataSet = New IndentDepotLinkClass().GetList(UnitCode, ddlIndent.SelectedValue,
                                                                If(picked, CType(Nothing, Date?), ReadDate(txtFrom.Text)),
                                                                If(picked, CType(Nothing, Date?), ReadDate(txtTo.Text)))
-        gvIndent.DataSource = ds
+        ReadDisabled(UnitCode)
+        ReadLimits(UnitCode)
+        Dim src As DataTable = If(ds IsNot Nothing AndAlso ds.Tables.Count > 0, ds.Tables(0), New DataTable())
+        Dim shown As DataTable = src.Clone()
+        For i As Integer = 0 To Math.Min(ShownRows, src.Rows.Count) - 1
+            shown.ImportRow(src.Rows(i))
+        Next
+        gvIndent.DataSource = shown
         gvIndent.DataBind()
         pnlList.Visible = True
+
+        Dim more As Boolean = src.Rows.Count > shown.Rows.Count
+        lblShown.Text = If(src.Rows.Count = 0, "", "Showing " & shown.Rows.Count.ToString(CultureInfo.InvariantCulture) & " of " & src.Rows.Count.ToString(CultureInfo.InvariantCulture) & " indents")
+        lnkMore.Visible = more
+        ' scrolling to the end loads the next rows by itself, but not while a depot panel is open (a postback would drop what is typed there)
+        If more AndAlso Not pnlEdit.Visible Then
+            ClientScript.RegisterStartupScript(Me.GetType(), "idlLazy",
+                "(function(){var b=document.getElementById('" & lnkMore.ClientID & "');if(!b||!('IntersectionObserver' in window))return;var d=false;" &
+                "var o=new IntersectionObserver(function(e){if(d)return;if(e[0].isIntersecting){d=true;setTimeout(function(){__doPostBack('" & lnkMore.UniqueID & "','');},300);}},{rootMargin:'0px 0px 150px 0px'});o.observe(b);})();", True)
+        End If
     End Sub
 
     Protected Sub btnSearch_Click(ByVal sender As Object, ByVal e As EventArgs)
@@ -155,16 +255,20 @@ Partial Class IndentDepotLinking
         End If
         Try
             ClosePanel()
-            gvIndent.PageIndex = 0
+            ShownRows = PageStep
             BindList()
         Catch ex As Exception
             ShowProblem("The indents could not be read.", ex)
         End Try
     End Sub
 
-    Protected Sub gvIndent_PageIndexChanging(ByVal sender As Object, ByVal e As GridViewPageEventArgs)
-        gvIndent.PageIndex = e.NewPageIndex
-        BindList()
+    Protected Sub lnkMore_Click(ByVal sender As Object, ByVal e As EventArgs)
+        Try
+            ShownRows += PageStep
+            BindList()
+        Catch ex As Exception
+            ShowProblem("More indents could not be read.", ex)
+        End Try
     End Sub
 
     Protected Sub gvIndent_RowCommand(ByVal sender As Object, ByVal e As GridViewCommandEventArgs)
@@ -189,6 +293,33 @@ Partial Class IndentDepotLinking
         litDate.Text = If(IsDBNull(h("created_date")), "", Convert.ToDateTime(h("created_date")).ToString("dd-MMM-yyyy HH:mm", CultureInfo.InvariantCulture))
         litVehicle.Text = Convert.ToString(h("vehicle_number"))
         litTransporter.Text = Convert.ToString(h("transporter_name"))
+
+        ReadDisabled(PickedUnit)
+        Dim off As Boolean = IsDisabled(PickedIndent)
+        pnlDisabled.Visible = off
+
+        frozen = False
+        Dim challans As New List(Of String)()
+        For Each dr As DataRow In ds.Tables(1).Rows
+            If Convert.ToInt32(dr("used_count")) > 0 Then
+                frozen = True
+                For Each c As String In Convert.ToString(dr("challan_nos")).Split(New Char() {","c}, StringSplitOptions.RemoveEmptyEntries)
+                    challans.Add(c.Trim())
+                Next
+            End If
+        Next
+        pnlLocked.Visible = frozen AndAlso Not off
+        If frozen Then litLocked.Text = "A despatch challan has already been made with this indent (challan " & String.Join(", ", challans) & "), so its depots and Times allowed can no longer be changed."
+        divAdd.Visible = Not (off OrElse frozen)
+        btnSave.Visible = Not (off OrElse frozen)
+        If off Then
+            Dim d As DataRow = disabledRows(PickedIndent)
+            litDisabled.Text = "This indent was disabled on " & Convert.ToDateTime(d("disabled_at")).ToString("dd-MMM-yyyy HH:mm", CultureInfo.InvariantCulture) &
+                               ": 24 hours have passed since its first challan (" &
+                               Convert.ToDateTime(d("first_challan_at")).ToString("dd-MMM-yyyy HH:mm", CultureInfo.InvariantCulture) &
+                               "). It is no longer offered on Create Despatch Challan."
+        End If
+
         rptDepots.DataSource = ds.Tables(1)
         rptDepots.DataBind()
 
@@ -212,7 +343,9 @@ Partial Class IndentDepotLinking
         If e.Item.ItemType <> ListItemType.Item AndAlso e.Item.ItemType <> ListItemType.AlternatingItem Then Exit Sub
         Dim r As DataRowView = CType(e.Item.DataItem, DataRowView)
         Dim linked As Boolean = Convert.ToString(r("is_linked")) = "Y"
-        Dim used As Boolean = Not IsDBNull(r("challan_no"))
+        Dim usedCount As Integer = Convert.ToInt32(r("used_count"))
+        Dim maxUse As Integer = Convert.ToInt32(r("max_use"))
+        Dim used As Boolean = usedCount > 0
         Dim side As String = Convert.ToString(r("added_side"))
 
         Dim by As String = ""
@@ -226,17 +359,26 @@ Partial Class IndentDepotLinking
             CType(e.Item.FindControl("litOn"), Literal).Text = Convert.ToDateTime(r("added_on")).ToString("dd-MMM-yyyy HH:mm", CultureInfo.InvariantCulture)
         End If
 
+        ' the number belongs to the Pando depot and linked depots; the vendor cannot change one set by HO
+        Dim hasLimit As Boolean = linked OrElse Convert.ToString(r("is_pando")) = "Y"
+        Dim txt As TextBox = CType(e.Item.FindControl("txtMax"), TextBox)
+        txt.Visible = hasLimit
+        txt.Text = maxUse.ToString(CultureInfo.InvariantCulture)
+        txt.Enabled = Not IsDisabled(PickedIndent) AndAlso Not frozen
+        CType(e.Item.FindControl("hdnMax"), HiddenField).Value = txt.Text
+
         Dim st As Label = CType(e.Item.FindControl("lblStatus"), Label)
+        Dim full As Boolean = used AndAlso usedCount >= maxUse
         If used Then
-            st.Text = "Used - challan " & Convert.ToString(r("challan_no"))
-            st.CssClass = "idl-pill is-used"
+            st.Text = If(full, "Used ", "Open - used ") & usedCount.ToString(CultureInfo.InvariantCulture) & " of " &
+                      maxUse.ToString(CultureInfo.InvariantCulture) & " - challan " & Convert.ToString(r("challan_nos"))
         Else
             st.Text = "Open"
-            st.CssClass = "idl-pill is-open"
         End If
+        st.CssClass = If(full, "idl-pill is-used", "idl-pill is-open")
 
         ' the vendor may remove only what the vendor side added; HO may remove any unused link
-        CType(e.Item.FindControl("chkRemove"), CheckBox).Visible = linked AndAlso Not used AndAlso (Not IsVendor OrElse side = "VENDOR")
+        CType(e.Item.FindControl("chkRemove"), CheckBox).Visible = linked AndAlso Not used AndAlso Not frozen AndAlso Not IsDisabled(PickedIndent)
     End Sub
 
     Protected Sub btnSave_Click(ByVal sender As Object, ByVal e As EventArgs)
@@ -245,6 +387,20 @@ Partial Class IndentDepotLinking
             ClosePanel()
             Exit Sub
         End If
+
+        ' the scheduler may have disabled the indent after the page was opened
+        Try
+            ReadDisabled(PickedUnit)
+            If IsDisabled(PickedIndent) Then
+                BindDetail()
+                BindList()
+                RmActionPopup.Show(Me, "Nothing was saved: this indent has been disabled.", False)
+                Exit Sub
+            End If
+        Catch ex As Exception
+            ShowProblem("The links were NOT saved.", ex)
+            Exit Sub
+        End Try
 
         Dim add As New List(Of String)()
         For Each li As ListItem In lstAdd.Items
@@ -255,8 +411,25 @@ Partial Class IndentDepotLinking
             Dim chk As CheckBox = CType(item.FindControl("chkRemove"), CheckBox)
             If chk.Visible AndAlso chk.Checked Then remove.Add(CType(item.FindControl("hdnDepot"), HiddenField).Value)
         Next
-        If add.Count = 0 AndAlso remove.Count = 0 Then
-            RmActionPopup.Show(Me, "Nothing to save. Pick a depot to link, or tick Remove.", False)
+
+        ' only the numbers the user changed, so HO and the vendor cannot overwrite each other
+        Dim limits As New List(Of String)()
+        For Each item As RepeaterItem In rptDepots.Items
+            Dim txt As TextBox = CType(item.FindControl("txtMax"), TextBox)
+            If Not txt.Visible OrElse Not txt.Enabled Then Continue For
+            Dim depot As String = CType(item.FindControl("hdnDepot"), HiddenField).Value
+            If remove.Contains(depot) Then Continue For
+            Dim times As Integer
+            If Not Integer.TryParse(txt.Text.Trim(), times) OrElse times < 1 OrElse times > 99 Then
+                RmActionPopup.Show(Me, "Times allowed must be a number from 1 to 99.", False)
+                Exit Sub
+            End If
+            If times.ToString(CultureInfo.InvariantCulture) <> CType(item.FindControl("hdnMax"), HiddenField).Value Then
+                limits.Add(depot.Trim() & ":" & times.ToString(CultureInfo.InvariantCulture))
+            End If
+        Next
+        If add.Count = 0 AndAlso remove.Count = 0 AndAlso limits.Count = 0 Then
+            RmActionPopup.Show(Me, "Nothing to save. Pick a depot to link, change Times allowed, or tick Remove.", False)
             Exit Sub
         End If
 
@@ -273,6 +446,14 @@ Partial Class IndentDepotLinking
             Dim msg As String = "Saved. Depots linked: " & Convert.ToString(row("added")) & ", removed: " & Convert.ToString(row("removed")) & "."
             If Convert.ToInt32(row("kept_used")) > 0 Then msg &= vbLf & Convert.ToString(row("kept_used")) & " depot(s) not removed: the indent is already used there."
             If Convert.ToInt32(row("kept_other")) > 0 Then msg &= vbLf & Convert.ToString(row("kept_other")) & " depot(s) not removed: they were added by HO."
+
+            ' always called: it also forgets the number of a depot that was just removed
+            Dim limitRow As DataRow = New IndentDepotLinkClass().SaveLimits(PickedUnit, PickedIndent, String.Join(",", limits),
+                                                                            If(IsVendor, "VENDOR", "HO"), Convert.ToString(userInfo.userIDEntity)).Tables(0).Rows(0)
+            If Convert.ToString(limitRow("error_text")) <> "" Then msg &= vbLf & Convert.ToString(limitRow("error_text"))
+            If Convert.ToInt32(limitRow("changed")) > 0 Then msg &= vbLf & "Times allowed changed for " & Convert.ToString(limitRow("changed")) & " depot(s)."
+            If Convert.ToInt32(limitRow("below_used")) > 0 Then msg &= vbLf & Convert.ToString(limitRow("below_used")) & " number(s) not changed: lower than the times already used."
+            If Convert.ToInt32(limitRow("kept_ho")) > 0 Then msg &= vbLf & Convert.ToString(limitRow("kept_ho")) & " number(s) not changed: they were set by HO."
             BindDetail()
             BindList()
             RmActionPopup.Show(Me, msg, True)
